@@ -69,14 +69,20 @@ def _retrace_node_meta(node: fx.Node) -> None:
 
 def _is_2d_transpose(node: fx.Node) -> bool:
     """True if node is aten.t, permute([1,0]), or transpose(0,1) on a 2D input."""
-    if node.op != "call_function":
+    if node.op != "call_function" or node.target not in (
+        aten.t.default,
+        aten.permute.default,
+        aten.transpose.int,
+    ):
         return False
     inp_val = (
         node.args[0].meta.get("val")
         if node.args and isinstance(node.args[0], fx.Node)
         else None
     )
-    if inp_val is not None and inp_val.dim() != 2:
+    if inp_val is not None and (
+        not isinstance(inp_val, torch.Tensor) or inp_val.dim() != 2
+    ):
         return False
     if node.target is aten.t.default:
         return True

@@ -9,15 +9,28 @@ into:
 """
 
 import operator
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
 import torch.fx as fx
-from torch._inductor.fx_passes.decomp_comms import decomp_gram_matrix_all_gather
+from torch._inductor.fx_passes.decomp_comms import (
+    _is_2d_transpose,
+    decomp_gram_matrix_all_gather,
+    is_gram_mm,
+)
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.testing._internal.common_utils import HardwareClassification, run_tests
+from torch.fx.immutable_collections import immutable_list
+from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+)
 
 
 aten = torch.ops.aten
@@ -28,6 +41,7 @@ def _count_ops(graph: fx.Graph, target) -> int:  # type: ignore[type-arg]
     return sum(1 for n in graph.nodes if n.op == "call_function" and n.target is target)
 
 
+@instantiate_parametrized_tests
 class TestDecompGramMatrixAllGather(InductorTestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -44,6 +58,47 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
     def tearDownClass(cls):
         super().tearDownClass()
         dist.destroy_process_group()
+
+    @parametrize("multi_output", ["split", "chunk", "unbind"])
+    @parametrize("transpose_first", [False, True])
+    @parametrize("gram", [False, True])
+    def test_multi_output_without_collectives(
+        self, multi_output, transpose_first, gram
+    ):
+        def f(x):
+            if multi_output == "split":
+                a, b = torch.split(x, 4, dim=0)
+            elif multi_output == "chunk":
+                a, b = torch.chunk(x, 2, dim=0)
+            else:
+                a, b = torch.unbind(x.reshape(2, 4, 8), dim=0)
+            other = a if gram else b
+            if transpose_first:
+                return torch.mm(other.t(), a)
+            return torch.mm(a, other.t())
+
+        with FakeTensorMode() as mode:
+            x = torch.empty(8, 8, device=self.device)
+            traced = make_fx(f)(x)
+            FakeTensorProp(traced, mode).propagate(x)
+
+        getitems = list(
+            traced.graph.find_nodes(op="call_function", target=operator.getitem)
+        )
+        self.assertTrue(getitems)
+        for node in getitems:
+            self.assertIsInstance(node.args[0].meta["val"], immutable_list)
+            self.assertIsInstance(node.meta["val"], torch.Tensor)
+        self.assertFalse(
+            any("_c10d_functional" in str(node.target) for node in traced.graph.nodes)
+        )
+        (mm,) = traced.graph.find_nodes(op="call_function", target=aten.mm.default)
+        graph_before = str(traced.graph)
+        self.assertIs(decomp_gram_matrix_all_gather(traced), traced)
+        self.assertEqual(is_gram_mm(mm), gram)
+        traced.graph.lint()
+        self.assertEqual(str(traced.graph), graph_before)
+        self.assertEqual(mm.meta["val"].shape, (8, 8) if transpose_first else (4, 4))
 
     def test_muon_newton_schulz(self):
         """
@@ -485,6 +540,115 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             "all_gather should remain when split has other consumed getitems",
         )
         self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), 0)
+
+
+@instantiate_parametrized_tests
+class TestGramMatrixRecognition(InductorTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize(
+        "target,args",
+        [(operator.getitem, (0,)), (aten.clone.default, ()), (aten.detach.default, ())],
+    )
+    def test_non_transpose_target_does_not_read_metadata(self, target, args):
+        graph = fx.Graph()
+        source = graph.placeholder("source")
+        node = graph.call_function(target, args=(source, *args))
+        with patch.object(source, "meta") as metadata:
+            metadata.get.side_effect = AssertionError("非转置目标不应读取输入 metadata")
+            self.assertFalse(_is_2d_transpose(node))
+            metadata.get.assert_not_called()
+
+    @parametrize(
+        "target,args,swaps_dims",
+        [
+            (aten.t.default, (), True),
+            (aten.permute.default, ([1, 0],), True),
+            (aten.permute.default, ((1, 0),), True),
+            (aten.permute.default, ([0, 1],), False),
+            (aten.transpose.int, (0, 1), True),
+            (aten.transpose.int, (1, 0), True),
+            (aten.transpose.int, (-2, -1), True),
+            (aten.transpose.int, (-1, -2), True),
+            (aten.transpose.int, (0, 0), False),
+        ],
+    )
+    @parametrize("shape", [(4,), (4, 8), (2, 4, 8)])
+    def test_transpose_tensor_metadata(self, target, args, swaps_dims, shape):
+        graph = fx.Graph()
+        source = graph.placeholder("source")
+        source.meta["val"] = torch.empty(shape, device="meta")
+        node = graph.call_function(target, args=(source, *args))
+        self.assertEqual(_is_2d_transpose(node), swaps_dims and len(shape) == 2)
+
+    @parametrize(
+        "target,args",
+        [
+            (aten.t.default, ()),
+            (aten.permute.default, ([1, 0],)),
+            (aten.transpose.int, (0, 1)),
+        ],
+    )
+    @parametrize(
+        "metadata_kind",
+        ["immutable_list", "list", "tuple", "dict", "scalar", "dim_like"],
+    )
+    def test_transpose_rejects_non_tensor_metadata(self, target, args, metadata_kind):
+        tensor = torch.empty(4, 8, device="meta")
+        values = {
+            "immutable_list": immutable_list([tensor]),
+            "list": [tensor],
+            "tuple": (tensor,),
+            "dict": {"tensor": tensor},
+            "scalar": 2,
+            "dim_like": SimpleNamespace(dim=lambda: 2),
+        }
+        graph = fx.Graph()
+        source = graph.placeholder("source")
+        source.meta["val"] = values[metadata_kind]
+        node = graph.call_function(target, args=(source, *args))
+        self.assertFalse(_is_2d_transpose(node))
+
+    @parametrize(
+        "target,args",
+        [
+            (aten.t.default, ()),
+            (aten.permute.default, ([1, 0],)),
+            (aten.transpose.int, (0, 1)),
+        ],
+    )
+    @parametrize("explicit_none", [False, True])
+    def test_transpose_optional_metadata(self, target, args, explicit_none):
+        graph = fx.Graph()
+        source = graph.placeholder("source")
+        if explicit_none:
+            source.meta["val"] = None
+        node = graph.call_function(target, args=(source, *args))
+        self.assertTrue(_is_2d_transpose(node))
+
+    @parametrize(
+        "target,args",
+        [
+            (aten.t.default, ()),
+            (aten.permute.default, ([1, 0],)),
+            (aten.transpose.int, (-2, -1)),
+        ],
+    )
+    @parametrize("transpose_first", [False, True])
+    @parametrize("shared_source", [False, True])
+    def test_gram_mm_requires_shared_source(
+        self, target, args, transpose_first, shared_source
+    ):
+        graph = fx.Graph()
+        source = graph.placeholder("source")
+        other = graph.placeholder("other")
+        for node in (source, other):
+            node.meta["val"] = torch.empty(4, 8, device="meta")
+        transposed = graph.call_function(target, args=(source, *args))
+        base = source if shared_source else other
+        operands = (transposed, base) if transpose_first else (base, transposed)
+        mm = graph.call_function(aten.mm.default, args=operands)
+        self.assertEqual(is_gram_mm(mm), shared_source)
 
 
 if __name__ == "__main__":
